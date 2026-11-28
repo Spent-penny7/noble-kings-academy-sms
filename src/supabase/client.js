@@ -132,6 +132,238 @@ const saveMockData = (data) => {
   }
 };
 
+// Normalization & Duplication Security Helpers
+const normalizeText = (val) => String(val || '').trim().replace(/\s+/g, ' ').toLowerCase();
+const normalizeEmail = (val) => String(val || '').trim().toLowerCase();
+const normalizePhone = (val) => String(val || '').replace(/[\s\-()+]/g, '').toLowerCase();
+const isPlaceholderEmail = (email) => normalizeEmail(email).endsWith('@student.noblekingsacademy.edu');
+const isLegacyPlaceholderPhone = (phone) => normalizePhone(phone) === '15550199';
+
+const createNonPersistingSupabaseClient = () => {
+  if (!isSupabaseConfigured()) return null;
+  return createClient(supabaseUrl, supabaseAnonKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false
+    }
+  });
+};
+
+const getExistingRecords = async () => {
+  const currentMock = loadMockData();
+  let profiles = currentMock.profiles || [];
+  let students = currentMock.students || [];
+  let teachers = currentMock.teachers || [];
+
+  if (isSupabaseConfigured()) {
+    try {
+      const [pRes, sRes, tRes] = await Promise.all([
+        supabase.from('profiles').select('*'),
+        supabase.from('students').select('*'),
+        supabase.from('teachers').select('*')
+      ]);
+      if (!pRes.error && pRes.data) profiles = pRes.data;
+      if (!sRes.error && sRes.data) students = sRes.data;
+      if (!tRes.error && tRes.data) teachers = tRes.data;
+    } catch (err) {
+      console.warn('Supabase duplicate check fetch warning:', err);
+    }
+  }
+
+  return { currentMock, profiles, students, teachers };
+};
+
+const generateUniquePortalId = (profiles = [], students = [], teachers = [], prefix = '') => {
+  const usedIds = new Set(['000000']);
+  profiles.forEach((p) => { if (p.student_id) usedIds.add(String(p.student_id)); });
+  students.forEach((s) => { if (s.student_id) usedIds.add(String(s.student_id)); });
+  teachers.forEach((t) => { if (t.employee_id) usedIds.add(String(t.employee_id)); });
+
+  for (let attempt = 0; attempt < 250; attempt++) {
+    const candidate = prefix
+      ? prefix + Math.floor(1000 + Math.random() * 9000).toString()
+      : Math.floor(100000 + Math.random() * 900000).toString();
+    if (!usedIds.has(candidate)) return candidate;
+  }
+  return (prefix ? prefix + String(Date.now()).slice(-4) : String(Date.now()).slice(-6));
+};
+
+const generateUniqueAdmissionNumber = (portalId, students = []) => {
+  const year = new Date().getFullYear();
+  const usedAdmissions = new Set(students.map((s) => normalizeText(s.admission_number)).filter(Boolean));
+  const shortCandidate = `ADM-${year}-${portalId.slice(-3)}`;
+  if (!usedAdmissions.has(normalizeText(shortCandidate))) return shortCandidate;
+
+  const fullCandidate = `ADM-${year}-${portalId}`;
+  if (!usedAdmissions.has(normalizeText(fullCandidate))) return fullCandidate;
+
+  return `ADM-${year}-${portalId}-${Date.now().toString().slice(-3)}`;
+};
+
+const isExcludedRecord = (record, excludeSet) => {
+  if (!record || excludeSet.size === 0) return false;
+  return [record.id, record.user_id, record.student_id, record.employee_id]
+    .filter(Boolean)
+    .some((val) => excludeSet.has(String(val)));
+};
+
+const checkDuplicateUser = async (candidate, excludeIds = []) => {
+  const excludeSet = new Set(excludeIds.filter(Boolean).map(String));
+  const { profiles, students, teachers } = await getExistingRecords();
+
+  const role = candidate.role || 'student';
+  const candName = normalizeText(candidate.full_name);
+  const candEmail = normalizeEmail(candidate.email);
+  const candPhone = normalizePhone(candidate.phone);
+  const candParentPhone = normalizePhone(candidate.parent_guardian_phone || candidate.parent_phone);
+  const candClass = normalizeText(candidate.class_name);
+  const candDob = String(candidate.date_of_birth || '').trim();
+  const candPortalId = String(candidate.student_id || candidate.employee_id || '').trim();
+  const candAdmNo = normalizeText(candidate.admission_number);
+
+  const allAccounts = [
+    ...profiles.map((p) => ({ ...p, _sourceRole: p.role || 'profile' })),
+    ...students.map((s) => ({ ...s, _sourceRole: 'student' })),
+    ...teachers.map((t) => ({ ...t, _sourceRole: 'teacher' }))
+  ].filter((rec) => !isExcludedRecord(rec, excludeSet));
+
+  // 1. Cross-role Portal ID uniqueness
+  if (candPortalId) {
+    const idDup = allAccounts.find(
+      (rec) => String(rec.student_id || '').trim() === candPortalId || String(rec.employee_id || '').trim() === candPortalId
+    );
+    if (idDup) {
+      return {
+        duplicate: true,
+        field: 'portal_id',
+        message: `Security Alert: Portal ID "${candPortalId}" is already assigned to an existing account.`
+      };
+    }
+  }
+
+  // 2. Admission number uniqueness across students
+  if (candAdmNo) {
+    const admDup = students.find(
+      (s) => !isExcludedRecord(s, excludeSet) && normalizeText(s.admission_number) === candAdmNo
+    );
+    if (admDup) {
+      return {
+        duplicate: true,
+        field: 'admission_number',
+        message: `Security Alert: Admission number "${candidate.admission_number}" is already assigned to another student.`
+      };
+    }
+  }
+
+  // 3. Cross-role Email uniqueness
+  if (candEmail && !isPlaceholderEmail(candEmail)) {
+    const emailDup = allAccounts.find(
+      (rec) => normalizeEmail(rec.email || rec.profiles?.email) === candEmail
+    );
+    if (emailDup) {
+      return {
+        duplicate: true,
+        field: 'email',
+        message: `Security Alert: An account with email "${candidate.email.trim()}" already exists in the system.`
+      };
+    }
+  }
+
+  // 4. Cross-role Phone uniqueness (when a real personal phone number is provided)
+  if (candPhone.length >= 7 && !isLegacyPlaceholderPhone(candPhone)) {
+    const phoneDup = allAccounts.find((rec) => {
+      const recPhone = normalizePhone(rec.phone || rec.profiles?.phone);
+      return recPhone.length >= 7 && !isLegacyPlaceholderPhone(recPhone) && recPhone === candPhone;
+    });
+    if (phoneDup) {
+      return {
+        duplicate: true,
+        field: 'phone',
+        message: `Security Alert: An account with phone number "${candidate.phone.trim()}" already exists in the system.`
+      };
+    }
+  }
+
+  // 5. Role-specific identity duplication safeguards
+  if (candName) {
+    if (role === 'student') {
+      const studentRecords = [
+        ...students,
+        ...profiles.filter((p) => p.role === 'student')
+      ].filter((s) => !isExcludedRecord(s, excludeSet));
+
+      for (const rec of studentRecords) {
+        const recName = normalizeText(rec.full_name || rec.profiles?.full_name);
+        if (recName !== candName) continue;
+
+        const recClass = normalizeText(rec.class_name);
+        const recParentPhone = normalizePhone(rec.parent_guardian_phone || rec.parent_phone);
+        const recDob = String(rec.date_of_birth || '').trim();
+
+        if (candClass && recClass && recClass === candClass) {
+          return {
+            duplicate: true,
+            field: 'full_name',
+            message: `Duplicate Student Blocked: A student named "${candidate.full_name.trim()}" is already registered in ${candidate.class_name}.`
+          };
+        }
+        if (candParentPhone.length >= 7 && recParentPhone === candParentPhone) {
+          return {
+            duplicate: true,
+            field: 'full_name',
+            message: `Duplicate Student Blocked: A student named "${candidate.full_name.trim()}" with this parent/guardian phone already exists.`
+          };
+        }
+        if (candDob && recDob && recDob === candDob) {
+          return {
+            duplicate: true,
+            field: 'full_name',
+            message: `Duplicate Student Blocked: A student named "${candidate.full_name.trim()}" with the same date of birth already exists.`
+          };
+        }
+        if (!candClass && !recClass) {
+          return {
+            duplicate: true,
+            field: 'full_name',
+            message: `Duplicate Student Blocked: A student named "${candidate.full_name.trim()}" is already registered.`
+          };
+        }
+      }
+    } else if (role === 'teacher') {
+      const teacherRecords = [
+        ...teachers,
+        ...profiles.filter((p) => p.role === 'teacher')
+      ].filter((t) => !isExcludedRecord(t, excludeSet));
+
+      const teacherDup = teacherRecords.find(
+        (t) => normalizeText(t.full_name || t.profiles?.full_name) === candName
+      );
+      if (teacherDup) {
+        return {
+          duplicate: true,
+          field: 'full_name',
+          message: `Duplicate Teacher Blocked: A teacher named "${candidate.full_name.trim()}" is already registered.`
+        };
+      }
+    } else if (role === 'admin') {
+      const adminRecords = profiles.filter((p) => p.role === 'admin' && !isExcludedRecord(p, excludeSet));
+      const adminDup = adminRecords.find(
+        (a) => normalizeText(a.full_name) === candName
+      );
+      if (adminDup) {
+        return {
+          duplicate: true,
+          field: 'full_name',
+          message: `Duplicate Administrator Blocked: An administrator named "${candidate.full_name.trim()}" already exists.`
+        };
+      }
+    }
+  }
+
+  return { duplicate: false };
+};
+
 export const db = {
   isConfigured: isSupabaseConfigured,
 
@@ -969,19 +1201,32 @@ export const db = {
   },
 
   createTeacher: async (teacherData) => {
+    const dupCheck = await checkDuplicateUser({ ...teacherData, role: 'teacher' });
+    if (dupCheck.duplicate) {
+      return { data: null, error: { message: dupCheck.message } };
+    }
+
+    const { currentMock, profiles, students, teachers } = await getExistingRecords();
+    const employeeId = teacherData.employee_id || generateUniquePortalId(profiles, students, teachers);
+
     if (isSupabaseConfigured()) {
       try {
-        const { data, error } = await supabase.from('teachers').insert(teacherData).select().single();
-        if (!error) return { data, error: null };
+        const { data, error } = await supabase
+          .from('teachers')
+          .insert({ ...teacherData, employee_id: employeeId })
+          .select()
+          .single();
+        if (!error && data) return { data, error: null };
       } catch (err) {
         console.warn('Supabase createTeacher error:', err);
       }
     }
-    const currentMock = loadMockData();
+
     const newTeacher = {
       id: 'tch-' + Date.now(),
-      employee_id: Math.floor(100000 + Math.random() * 900000).toString(),
+      employee_id: employeeId,
       assigned_grades: ['Primary 1', 'JSS 1'],
+      status: 'approved',
       is_active: true,
       ...teacherData
     };
@@ -1015,6 +1260,24 @@ export const db = {
   },
 
   updateTeacher: async (teacherId, updates) => {
+    const { teachers: existingTeachers } = await getExistingRecords();
+    const existingTeacher = existingTeachers.find(
+      (t) => t.id === teacherId || t.employee_id === teacherId
+    );
+    const excludeIds = [
+      teacherId,
+      existingTeacher?.id,
+      existingTeacher?.user_id,
+      existingTeacher?.employee_id
+    ].filter(Boolean);
+    const dupCheck = await checkDuplicateUser(
+      { ...(existingTeacher || {}), ...updates, role: 'teacher' },
+      excludeIds
+    );
+    if (dupCheck.duplicate) {
+      return { data: null, error: { message: dupCheck.message } };
+    }
+
     if (isSupabaseConfigured()) {
       try {
         await supabase
@@ -1108,30 +1371,174 @@ export const db = {
   },
 
   createStudent: async (studentData) => {
+    const fullName = String(studentData?.full_name || '').trim();
+    if (!fullName) {
+      return { data: null, error: { message: 'Student full name is required.' } };
+    }
+
+    const dupCheck = await checkDuplicateUser({
+      ...studentData,
+      full_name: fullName,
+      role: 'student'
+    });
+    if (dupCheck.duplicate) {
+      return { data: null, error: { message: dupCheck.message } };
+    }
+
+    const { currentMock, profiles, students, teachers } = await getExistingRecords();
+    const newStudentId = studentData.student_id || generateUniquePortalId(profiles, students, teachers);
+    const admissionNumber = studentData.admission_number || generateUniqueAdmissionNumber(newStudentId, students);
+    const dateOfAdmission = studentData.date_of_admission || new Date().toISOString().split('T')[0];
+    const className = studentData.class_name || 'Primary 1';
+    const email = studentData.email && studentData.email.trim().length > 0
+      ? studentData.email.trim()
+      : `${newStudentId}@student.noblekingsacademy.edu`;
+    const phone = studentData.phone?.trim() || '';
+    const address = studentData.address?.trim() || '';
+    const parentName = studentData.parent_guardian_name?.trim() || '';
+    const parentPhone = studentData.parent_guardian_phone?.trim() || '';
+    const status = studentData.status || 'approved';
+    const isActive = studentData.is_active !== undefined ? studentData.is_active : status === 'approved';
+    const initialPassword = studentData.password && studentData.password.trim().length >= 6
+      ? studentData.password.trim()
+      : 'student123';
+
     if (isSupabaseConfigured()) {
       try {
-        const { data, error } = await supabase.from('students').insert(studentData).select().single();
-        if (!error) return { data, error: null };
+        const tempClient = createNonPersistingSupabaseClient();
+        let authUserId = null;
+
+        if (tempClient) {
+          const { data: signUpData, error: signUpError } = await tempClient.auth.signUp({
+            email,
+            password: initialPassword,
+            options: {
+              data: {
+                full_name: fullName,
+                role: 'student',
+                student_id: newStudentId,
+                class_name: className
+              }
+            }
+          });
+          if (!signUpError && signUpData?.user?.id) {
+            authUserId = signUpData.user.id;
+          }
+        }
+
+        if (authUserId) {
+          await supabase.from('profiles').upsert({
+            user_id: authUserId,
+            full_name: fullName,
+            role: 'student',
+            student_id: newStudentId,
+            phone,
+            address,
+            date_of_birth: studentData.date_of_birth || null,
+            gender: studentData.gender || null
+          }, { onConflict: 'user_id' });
+        }
+
+        const { data, error } = await supabase
+          .from('students')
+          .insert({
+            ...(authUserId ? { user_id: authUserId } : {}),
+            student_id: newStudentId,
+            admission_number: admissionNumber,
+            date_of_admission: dateOfAdmission,
+            parent_guardian_name: parentName,
+            parent_guardian_phone: parentPhone,
+            parent_guardian_address: address,
+            class_name: className,
+            status,
+            is_active: isActive
+          })
+          .select()
+          .single();
+
+        if (!error && data) {
+          return {
+            data: {
+              ...data,
+              full_name: fullName,
+              email,
+              phone,
+              class_name: className
+            },
+            error: null
+          };
+        }
       } catch (err) {
-        console.warn('Supabase createStudent error:', err);
+        console.warn('Supabase createStudent error, using local store:', err);
       }
     }
-    const currentMock = loadMockData();
-    const newStudentId = Math.floor(100000 + Math.random() * 900000).toString();
-    const newStudent = {
-      id: 'stu-' + Date.now(),
+
+    const uniqueSuffix = `${Date.now()}-${newStudentId.slice(-3)}`;
+    const mockUserId = 'u-' + uniqueSuffix;
+    const mockProfile = {
+      id: 'prof-' + uniqueSuffix,
+      user_id: mockUserId,
+      full_name: fullName,
+      role: 'student',
+      email,
       student_id: newStudentId,
-      admission_number: 'ADM-' + new Date().getFullYear() + '-' + newStudentId.slice(-3),
-      date_of_admission: new Date().toISOString().split('T')[0],
-      is_active: true,
-      ...studentData
+      class_name: className,
+      phone,
+      address,
+      date_of_birth: studentData.date_of_birth || '',
+      gender: studentData.gender || '',
+      parent_guardian_name: parentName,
+      parent_guardian_phone: parentPhone,
+      status,
+      is_active: isActive,
+      created_at: new Date().toISOString()
     };
+    const newStudent = {
+      id: 'stu-' + uniqueSuffix,
+      user_id: mockUserId,
+      student_id: newStudentId,
+      admission_number: admissionNumber,
+      full_name: fullName,
+      email,
+      phone,
+      address,
+      date_of_birth: studentData.date_of_birth || '',
+      gender: studentData.gender || '',
+      date_of_admission: dateOfAdmission,
+      class_name: className,
+      parent_guardian_name: parentName,
+      parent_guardian_phone: parentPhone,
+      password: initialPassword,
+      status,
+      is_active: isActive,
+      created_at: new Date().toISOString()
+    };
+
+    currentMock.profiles.push(mockProfile);
     currentMock.students.push(newStudent);
     saveMockData(currentMock);
     return { data: newStudent, error: null };
   },
 
   updateStudent: async (studentId, updates) => {
+    const { students: existingStudents } = await getExistingRecords();
+    const existingStudent = existingStudents.find(
+      (s) => s.id === studentId || s.student_id === studentId
+    );
+    const excludeIds = [
+      studentId,
+      existingStudent?.id,
+      existingStudent?.user_id,
+      existingStudent?.student_id
+    ].filter(Boolean);
+    const dupCheck = await checkDuplicateUser(
+      { ...(existingStudent || {}), ...updates, role: 'student' },
+      excludeIds
+    );
+    if (dupCheck.duplicate) {
+      return { data: null, error: { message: dupCheck.message } };
+    }
+
     if (isSupabaseConfigured()) {
       try {
         await supabase
@@ -1273,12 +1680,25 @@ export const db = {
   // Authentication helpers
   signUp: async (providedEmail, password, metadata = {}) => {
     const role = metadata.role || 'student';
-    const fullName = metadata.full_name || 'Noble Student';
-    // Generate a unique 6-digit Student / Portal ID
-    const generatedSixDigitId = Math.floor(100000 + Math.random() * 900000).toString();
+    const fullName = String(metadata.full_name || 'Noble Student').trim();
+
+    const dupCheck = await checkDuplicateUser({
+      ...metadata,
+      full_name: fullName,
+      email: providedEmail,
+      role
+    });
+    if (dupCheck.duplicate) {
+      return { data: null, error: { message: dupCheck.message } };
+    }
+
+    const { currentMock, profiles, students, teachers } = await getExistingRecords();
+    const generatedSixDigitId = generateUniquePortalId(profiles, students, teachers);
+    const admissionNumber = generateUniqueAdmissionNumber(generatedSixDigitId, students);
     const email = providedEmail && providedEmail.trim().length > 0
       ? providedEmail.trim()
       : `${generatedSixDigitId}@student.noblekingsacademy.edu`;
+    const phone = metadata.phone?.trim() || '';
 
     if (isSupabaseConfigured()) {
       try {
@@ -1303,7 +1723,7 @@ export const db = {
             full_name: fullName,
             role: role,
             student_id: generatedSixDigitId,
-            phone: metadata.phone || '',
+            phone,
             address: metadata.address || ''
           };
           await supabase.from('profiles').insert(profileData);
@@ -1321,7 +1741,7 @@ export const db = {
             await supabase.from('students').insert({
               user_id: data.user.id,
               student_id: generatedSixDigitId,
-              admission_number: 'ADM-' + new Date().getFullYear() + '-' + generatedSixDigitId.slice(-3),
+              admission_number: admissionNumber,
               date_of_admission: new Date().toISOString().split('T')[0],
               parent_guardian_name: metadata.parent_name || '',
               parent_guardian_phone: metadata.parent_phone || '',
@@ -1337,10 +1757,10 @@ export const db = {
     }
 
     // Fallback Mock SignUp
-    const currentMock = loadMockData();
-    const mockUserId = 'u-' + Date.now();
+    const uniqueSuffix = `${Date.now()}-${generatedSixDigitId.slice(-3)}`;
+    const mockUserId = 'u-' + uniqueSuffix;
     const mockProfile = {
-      id: 'prof-' + Date.now(),
+      id: 'prof-' + uniqueSuffix,
       user_id: mockUserId,
       full_name: fullName,
       role: role,
@@ -1349,18 +1769,18 @@ export const db = {
       class_name: metadata.class_name || 'Primary 1',
       parent_guardian_name: metadata.parent_name || '',
       parent_guardian_phone: metadata.parent_phone || '',
-      phone: metadata.phone || '+1-555-0199'
+      phone
     };
     currentMock.profiles.push(mockProfile);
 
     if (role === 'teacher') {
       currentMock.teachers.push({
-        id: 'tch-' + Date.now(),
+        id: 'tch-' + uniqueSuffix,
         user_id: mockUserId,
         employee_id: generatedSixDigitId,
         full_name: fullName,
         email: email,
-        phone: metadata.phone || '+1-555-0199',
+        phone,
         qualification: metadata.qualification || 'B.Ed',
         specialization: metadata.specialization || 'Education',
         assigned_grades: ['Primary 1'],
@@ -1368,13 +1788,15 @@ export const db = {
       });
     } else if (role === 'student') {
       currentMock.students.push({
-        id: 'stu-' + Date.now(),
+        id: 'stu-' + uniqueSuffix,
         user_id: mockUserId,
         student_id: generatedSixDigitId,
-        admission_number: 'ADM-' + new Date().getFullYear() + '-' + generatedSixDigitId.slice(-3),
+        admission_number: admissionNumber,
         full_name: fullName,
         email: email,
-        phone: metadata.phone || '+1-555-0199',
+        phone,
+        parent_guardian_name: metadata.parent_name || '',
+        parent_guardian_phone: metadata.parent_phone || '',
         date_of_admission: new Date().toISOString().split('T')[0],
         class_name: metadata.class_name || 'Primary 1',
         status: 'pending',
@@ -1639,6 +2061,26 @@ export const db = {
   },
 
   updateAdminProfile: async (adminData) => {
+    const { profiles: existingProfiles } = await getExistingRecords();
+    const existingAdmin = existingProfiles.find(
+      (p) => p.id === adminData.id || p.student_id === adminData.student_id || p.user_id === adminData.user_id
+    );
+    const excludeIds = [
+      adminData.id,
+      adminData.user_id,
+      adminData.student_id,
+      existingAdmin?.id,
+      existingAdmin?.user_id,
+      existingAdmin?.student_id
+    ].filter(Boolean);
+    const dupCheck = await checkDuplicateUser(
+      { ...(existingAdmin || {}), ...adminData, role: 'admin' },
+      excludeIds
+    );
+    if (dupCheck.duplicate) {
+      return { data: null, error: { message: dupCheck.message } };
+    }
+
     let updatedProfile = adminData;
     if (isSupabaseConfigured()) {
       try {
@@ -1733,13 +2175,30 @@ export const db = {
   },
 
   createAdminAccount: async (adminData) => {
-    const generatedAdminId = '10' + Math.floor(1000 + Math.random() * 9000).toString();
+    const fullName = String(adminData?.full_name || '').trim();
+    const email = String(adminData?.email || '').trim();
+    const phone = adminData?.phone?.trim() || '';
+
+    const dupCheck = await checkDuplicateUser({
+      ...adminData,
+      full_name: fullName,
+      email,
+      phone,
+      role: 'admin'
+    });
+    if (dupCheck.duplicate) {
+      return { data: null, error: { message: dupCheck.message } };
+    }
+
+    const { currentMock, profiles, students, teachers } = await getExistingRecords();
+    const generatedAdminId = generateUniquePortalId(profiles, students, teachers, '10');
+    const uniqueSuffix = `${Date.now()}-${generatedAdminId.slice(-3)}`;
     const newAdmin = {
-      id: 'prof-admin-' + Date.now(),
-      user_id: 'u-admin-' + Date.now(),
-      full_name: adminData.full_name,
-      email: adminData.email,
-      phone: adminData.phone || '+1-555-0100',
+      id: 'prof-admin-' + uniqueSuffix,
+      user_id: 'u-admin-' + uniqueSuffix,
+      full_name: fullName,
+      email,
+      phone,
       role: 'admin',
       admin_title: adminData.admin_title || 'System Administrator',
       student_id: generatedAdminId,
@@ -1757,7 +2216,6 @@ export const db = {
       }
     }
 
-    const currentMock = loadMockData();
     currentMock.profiles.push(newAdmin);
     saveMockData(currentMock);
     return { data: newAdmin, error: null };

@@ -79,6 +79,23 @@ function AdminDashboard({ onLogout }) {
   const [newSession, setNewSession] = useState({ session_name: '', start_date: '', end_date: '', term: 'Third Term', is_current: false });
   const [showAnnModal, setShowAnnModal] = useState(false);
   const [newAnnouncement, setNewAnnouncement] = useState({ title: '', content: '', target_audience: 'all' });
+  const [showAddStudentModal, setShowAddStudentModal] = useState(false);
+  const [addStudentError, setAddStudentError] = useState('');
+  const [addStudentLoading, setAddStudentLoading] = useState(false);
+  const [createdStudentReceipt, setCreatedStudentReceipt] = useState(null);
+  const [newStudentForm, setNewStudentForm] = useState({
+    full_name: '',
+    class_name: 'Primary 1',
+    email: '',
+    phone: '',
+    date_of_birth: '',
+    gender: '',
+    parent_guardian_name: '',
+    parent_guardian_phone: '',
+    address: '',
+    password: ''
+  });
+  const [adminCreateError, setAdminCreateError] = useState('');
 
   function showNotice(message, type = 'success') {
     setNotification({ message, type });
@@ -808,16 +825,22 @@ function AdminDashboard({ onLogout }) {
 
   const handleCreateAdmin = async (e) => {
     e.preventDefault();
+    setAdminCreateError('');
     if (newAdminForm.password !== newAdminForm.confirm_password) {
-      showNotice('Admin security passwords do not match.', 'error');
+      const msg = 'Admin security passwords do not match.';
+      setAdminCreateError(msg);
+      showNotice(msg, 'error');
       return;
     }
     if (newAdminForm.password.length < 6) {
-      showNotice('Admin password must be at least 6 characters.', 'error');
+      const msg = 'Admin password must be at least 6 characters.';
+      setAdminCreateError(msg);
+      showNotice(msg, 'error');
       return;
     }
     const { data, error } = await db.createAdminAccount(newAdminForm);
     if (error) {
+      setAdminCreateError(error.message);
       showNotice(error.message, 'error');
     } else {
       const refreshed = await db.getAdmins();
@@ -830,7 +853,77 @@ function AdminDashboard({ onLogout }) {
         password: '',
         confirm_password: ''
       });
+      setAdminCreateError('');
       showNotice(`🎉 Administrator ${data.full_name} (${data.admin_title}) appointed successfully! Admin ID: ${data.student_id}`);
+    }
+  };
+
+  const resetNewStudentForm = (defaultClass = '') => {
+    const fallbackClass = defaultClass || classes[0]?.class_name || 'Primary 1';
+    setNewStudentForm({
+      full_name: '',
+      class_name: fallbackClass,
+      email: '',
+      phone: '',
+      date_of_birth: '',
+      gender: '',
+      parent_guardian_name: '',
+      parent_guardian_phone: '',
+      address: '',
+      password: ''
+    });
+    setAddStudentError('');
+  };
+
+  const handleOpenAddStudentModal = () => {
+    resetNewStudentForm(classes[0]?.class_name || 'Primary 1');
+    setShowAddStudentModal(true);
+  };
+
+  const handleCreateStudent = async (e) => {
+    e.preventDefault();
+    setAddStudentError('');
+
+    if (!newStudentForm.full_name.trim()) {
+      setAddStudentError('Student full name is required.');
+      return;
+    }
+    if (newStudentForm.password && newStudentForm.password.trim().length > 0 && newStudentForm.password.trim().length < 6) {
+      setAddStudentError('Portal password must be at least 6 characters (or leave blank to use default).');
+      return;
+    }
+
+    setAddStudentLoading(true);
+    try {
+      const { data, error } = await db.createStudent({
+        ...newStudentForm,
+        class_name: newStudentForm.class_name || classes[0]?.class_name || 'Primary 1',
+        status: 'approved',
+        is_active: true
+      });
+      if (error) {
+        setAddStudentError(error.message || 'Unable to add student.');
+        showNotice(error.message || 'Unable to add student.', 'error');
+        return;
+      }
+
+      const refreshed = await db.getStudents();
+      if (refreshed.data) setStudents(refreshed.data);
+
+      setCreatedStudentReceipt({
+        full_name: data.full_name,
+        student_id: data.student_id,
+        admission_number: data.admission_number,
+        class_name: data.class_name,
+        email: data.email
+      });
+      setShowAddStudentModal(false);
+      resetNewStudentForm();
+      showNotice(`🎓 Student ${data.full_name} added! Portal ID: ${data.student_id} (${data.admission_number})`);
+    } catch (err) {
+      setAddStudentError(err.message || 'Failed to create student.');
+    } finally {
+      setAddStudentLoading(false);
     }
   };
 
@@ -1905,18 +1998,47 @@ function AdminDashboard({ onLogout }) {
         {/* TAB 6: STUDENTS REGISTRY */}
         {activeTab === 'students' && (
           <div className="tab-content card">
-            <div className="card-header-flex">
+            <div className="card-header-flex" style={{ gap: '12px', flexWrap: 'wrap' }}>
               <h2>🎓 Students Registry & Admissions</h2>
-              <div style={{ width: '280px' }}>
-                <input
-                  type="text"
-                  placeholder="Search students by name, ID..."
-                  value={studentSearchQuery}
-                  onChange={(e) => setStudentSearchQuery(e.target.value)}
-                  style={{ padding: '8px 12px', width: '100%', borderRadius: '6px', border: '1px solid #cbd5e1' }}
-                />
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                <div style={{ width: '260px' }}>
+                  <input
+                    type="text"
+                    placeholder="Search students by name, ID..."
+                    value={studentSearchQuery}
+                    onChange={(e) => setStudentSearchQuery(e.target.value)}
+                    style={{ padding: '8px 12px', width: '100%', borderRadius: '6px', border: '1px solid #cbd5e1' }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={handleOpenAddStudentModal}
+                  className="btn-primary"
+                  style={{ padding: '9px 16px', fontSize: '0.88rem', fontWeight: 700, whiteSpace: 'nowrap' }}
+                >
+                  + Add Student
+                </button>
               </div>
             </div>
+
+            {createdStudentReceipt && (
+              <div className="cg-alert cg-alert-success" style={{ marginTop: '14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                <div>
+                  <strong>✓ Student Registered &amp; Activated:</strong> {createdStudentReceipt.full_name} ({createdStudentReceipt.class_name}) &bull;{' '}
+                  Portal ID: <code>{createdStudentReceipt.student_id}</code> &bull;{' '}
+                  Admission No: <code>{createdStudentReceipt.admission_number}</code> &bull;{' '}
+                  Email: <span>{createdStudentReceipt.email}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCreatedStudentReceipt(null)}
+                  style={{ background: 'none', border: 'none', cursor: 'pointer', fontWeight: 800, color: '#166534', fontSize: '1rem' }}
+                  aria-label="Dismiss receipt"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
 
             <div className="table-responsive" style={{ marginTop: '16px' }}>
               <table className="data-table">
@@ -2165,6 +2287,11 @@ function AdminDashboard({ onLogout }) {
               </div>
 
               <form onSubmit={handleCreateAdmin}>
+                {adminCreateError && (
+                  <div className="cg-alert cg-alert-error" style={{ marginBottom: '16px' }}>
+                    {adminCreateError}
+                  </div>
+                )}
                 <div className="cg-form-row mb-20">
                   <div className="cg-input-group">
                     <label>Administrator Full Name</label>
@@ -3061,6 +3188,171 @@ function AdminDashboard({ onLogout }) {
                   </button>
                   <button type="submit" className="btn-primary" style={{ background: '#0b2a5c' }}>
                     Save Admin Details
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* MODAL: ADD STUDENT MANUALLY */}
+        {showAddStudentModal && (
+          <div className="modal-overlay">
+            <div className="modal-card" style={{ maxWidth: '640px', maxHeight: '90vh', overflowY: 'auto' }}>
+              <h3 style={{ color: '#000000', fontWeight: 800, margin: '0 0 6px' }}>
+                🎓 Add New Student Manually
+              </h3>
+              <p style={{ fontSize: '0.85rem', color: '#64748b', marginBottom: '14px' }}>
+                Automatically generates a unique 6-digit Student Portal ID and Admission Number, activates the account immediately, and prevents duplicate registrations.
+              </p>
+
+              {addStudentError && (
+                <div className="cg-alert cg-alert-error" style={{ marginBottom: '14px' }}>
+                  {addStudentError}
+                </div>
+              )}
+
+              <form onSubmit={handleCreateStudent}>
+                <div className="cg-form-row mb-20">
+                  <div className="cg-input-group">
+                    <label style={{ color: '#0f172a', fontWeight: 700 }}>Student Full Name *</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. Chinedu Okafor"
+                      value={newStudentForm.full_name}
+                      onChange={(e) => setNewStudentForm({ ...newStudentForm, full_name: e.target.value })}
+                      required
+                    />
+                  </div>
+                  <div className="cg-input-group">
+                    <label style={{ color: '#0f172a', fontWeight: 700 }}>Class / Grade *</label>
+                    <select
+                      value={newStudentForm.class_name}
+                      onChange={(e) => setNewStudentForm({ ...newStudentForm, class_name: e.target.value })}
+                      className="cg-select"
+                      required
+                    >
+                      {classes.length > 0 ? (
+                        classes.map((cls) => (
+                          <option key={cls.id || cls.class_name} value={cls.class_name}>
+                            {cls.class_name}
+                          </option>
+                        ))
+                      ) : (
+                        <>
+                          <option value="Primary 1">Primary 1</option>
+                          <option value="JSS 1">JSS 1</option>
+                        </>
+                      )}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="cg-form-row mb-20">
+                  <div className="cg-input-group">
+                    <label style={{ color: '#0f172a', fontWeight: 700 }}>Email Address (Optional)</label>
+                    <input
+                      type="email"
+                      placeholder="Auto-generated from ID if left blank"
+                      value={newStudentForm.email}
+                      onChange={(e) => setNewStudentForm({ ...newStudentForm, email: e.target.value })}
+                    />
+                  </div>
+                  <div className="cg-input-group">
+                    <label style={{ color: '#0f172a', fontWeight: 700 }}>Student Phone (Optional)</label>
+                    <input
+                      type="tel"
+                      placeholder="e.g. +234 800 000 0000"
+                      value={newStudentForm.phone}
+                      onChange={(e) => setNewStudentForm({ ...newStudentForm, phone: e.target.value })}
+                    />
+                  </div>
+                </div>
+
+                <div className="cg-form-row mb-20">
+                  <div className="cg-input-group">
+                    <label style={{ color: '#0f172a', fontWeight: 700 }}>Date of Birth (Optional)</label>
+                    <input
+                      type="date"
+                      value={newStudentForm.date_of_birth}
+                      onChange={(e) => setNewStudentForm({ ...newStudentForm, date_of_birth: e.target.value })}
+                    />
+                  </div>
+                  <div className="cg-input-group">
+                    <label style={{ color: '#0f172a', fontWeight: 700 }}>Gender (Optional)</label>
+                    <select
+                      value={newStudentForm.gender}
+                      onChange={(e) => setNewStudentForm({ ...newStudentForm, gender: e.target.value })}
+                      className="cg-select"
+                    >
+                      <option value="">Select gender</option>
+                      <option value="Male">Male</option>
+                      <option value="Female">Female</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="cg-form-row mb-20">
+                  <div className="cg-input-group">
+                    <label style={{ color: '#0f172a', fontWeight: 700 }}>Parent / Guardian Name</label>
+                    <input
+                      type="text"
+                      placeholder="Parent or guardian full name"
+                      value={newStudentForm.parent_guardian_name}
+                      onChange={(e) => setNewStudentForm({ ...newStudentForm, parent_guardian_name: e.target.value })}
+                    />
+                  </div>
+                  <div className="cg-input-group">
+                    <label style={{ color: '#0f172a', fontWeight: 700 }}>Parent / Guardian Phone</label>
+                    <input
+                      type="tel"
+                      placeholder="e.g. +234 801 234 5678"
+                      value={newStudentForm.parent_guardian_phone}
+                      onChange={(e) => setNewStudentForm({ ...newStudentForm, parent_guardian_phone: e.target.value })}
+                    />
+                  </div>
+                </div>
+
+                <div className="cg-form-row mb-20">
+                  <div className="cg-input-group">
+                    <label style={{ color: '#0f172a', fontWeight: 700 }}>Residential Address (Optional)</label>
+                    <input
+                      type="text"
+                      placeholder="Student home address"
+                      value={newStudentForm.address}
+                      onChange={(e) => setNewStudentForm({ ...newStudentForm, address: e.target.value })}
+                    />
+                  </div>
+                  <div className="cg-input-group">
+                    <label style={{ color: '#0f172a', fontWeight: 700 }}>Initial Portal Password (Optional)</label>
+                    <input
+                      type="password"
+                      placeholder="Min 6 chars (default: student123)"
+                      value={newStudentForm.password}
+                      onChange={(e) => setNewStudentForm({ ...newStudentForm, password: e.target.value })}
+                    />
+                  </div>
+                </div>
+
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddStudentModal(false);
+                      resetNewStudentForm();
+                    }}
+                    className="btn btn-secondary"
+                    disabled={addStudentLoading}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn-primary"
+                    style={{ background: '#16a34a' }}
+                    disabled={addStudentLoading}
+                  >
+                    {addStudentLoading ? 'Adding Student...' : '✓ Add Student & Generate ID'}
                   </button>
                 </div>
               </form>
