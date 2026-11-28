@@ -39,7 +39,7 @@ const INITIAL_MOCK_DATA = {
     id: 'school-1',
     school_name: 'Noble Kings and Queens Academy',
     school_code: 'NKA001',
-    school_address: 'Plot 25 Road D2, Zone D, Bmuko, Dutse, Abuja, F.C.T',
+    school_address: 'plot D2/25 ZoneD, Along Venus Quarry road dutse Bmuko, Dutse Alhaji',
     school_phone: '07017372474',
     school_email: 'noblekingsandqueens11@yahoo.com',
     principal_name: 'Dr. Samuel Adebayo',
