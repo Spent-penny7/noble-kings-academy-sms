@@ -1040,13 +1040,6 @@ function AdminDashboard({ onLogout }) {
           >
             👤 Profile
           </button>
-          <button
-            className={`nav-item ${activeTab === 'settings' ? 'active' : ''}`}
-            onClick={() => switchTab('settings')}
-            style={{ borderRadius: '6px', margin: '2px 0', color: activeTab === 'settings' ? '#ffffff' : '#cbd5e1', background: activeTab === 'settings' ? '#16a34a' : 'transparent', fontWeight: 600 }}
-          >
-            ⚙️ School Settings
-          </button>
         </nav>
 
       </aside>
