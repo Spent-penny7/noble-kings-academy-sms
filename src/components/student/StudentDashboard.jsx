@@ -141,7 +141,7 @@ function StudentDashboard({ onLogout }) {
           </div>
           <div className="nkqa-header-details">
             <h1 className="nkqa-school-title">{(schoolSettings?.school_name || 'NOBLE KINGS AND QUEENS ACADEMY').toUpperCase()}</h1>
-            <p className="nkqa-address-text">{schoolSettings?.school_address || 'plot D2/25 ZoneD, Along Venus Quarry road dutse Bmuko, Dutse Alhaji'}</p>
+            <p className="nkqa-address-text">{schoolSettings?.school_address || 'plot D2/25 ZoneD, Along Venus Quarry road dutse Bmuko, Dutse-Abuja'}</p>
             <p className="nkqa-contact-text">
               <span>E-MAIL: {schoolSettings?.school_email || 'noblekingsandqueens11@yahoo.com'}</span>
               <span>TEL: {schoolSettings?.school_phone || '+2347017372474'}</span>

@@ -31,6 +31,7 @@ const INITIAL_MOCK_DATA = {
       phone: '+1-555-0100',
       email: 'admin@school.com',
       student_id: '000000',
+      password: 'admin123',
       status: 'approved',
       is_active: true
     }
@@ -39,7 +40,7 @@ const INITIAL_MOCK_DATA = {
     id: 'school-1',
     school_name: 'Noble Kings and Queens Academy',
     school_code: 'NKA001',
-    school_address: 'plot D2/25 ZoneD, Along Venus Quarry road dutse Bmuko, Dutse Alhaji',
+    school_address: 'plot D2/25 ZoneD, Along Venus Quarry road dutse Bmuko, Dutse-Abuja',
     school_phone: '07017372474',
     school_email: 'noblekingsandqueens11@yahoo.com',
     principal_name: 'Dr. Samuel Adebayo',
@@ -114,6 +115,9 @@ const loadMockData = () => {
         }
         parsed.profiles.forEach(p => {
           if (!p.status) p.status = p.is_active === false ? 'disabled' : 'approved';
+          if (p.role === 'admin' && !p.password && (p.student_id === '000000' || p.email === 'admin@school.com')) {
+            p.password = 'admin123';
+          }
         });
         return parsed;
       }
@@ -1201,35 +1205,135 @@ export const db = {
   },
 
   createTeacher: async (teacherData) => {
-    const dupCheck = await checkDuplicateUser({ ...teacherData, role: 'teacher' });
+    const fullName = String(teacherData?.full_name || '').trim();
+    if (!fullName) {
+      return { data: null, error: { message: 'Teacher full name is required.' } };
+    }
+
+    const dupCheck = await checkDuplicateUser({
+      ...teacherData,
+      full_name: fullName,
+      role: 'teacher'
+    });
     if (dupCheck.duplicate) {
       return { data: null, error: { message: dupCheck.message } };
     }
 
     const { currentMock, profiles, students, teachers } = await getExistingRecords();
     const employeeId = teacherData.employee_id || generateUniquePortalId(profiles, students, teachers);
+    const email = teacherData.email && teacherData.email.trim().length > 0
+      ? teacherData.email.trim()
+      : `${employeeId}@student.noblekingsacademy.edu`;
+    const phone = teacherData.phone?.trim() || '';
+    const qualification = teacherData.qualification?.trim() || 'B.Ed';
+    const specialization = teacherData.specialization?.trim() || 'General';
+    const assignedGrades = Array.isArray(teacherData.assigned_grades)
+      ? teacherData.assigned_grades
+      : [];
+    const status = teacherData.status || 'approved';
+    const isActive = teacherData.is_active !== undefined ? teacherData.is_active : status === 'approved';
+    const initialPassword = teacherData.password && teacherData.password.trim().length >= 6
+      ? teacherData.password.trim()
+      : 'teacher123';
 
     if (isSupabaseConfigured()) {
       try {
+        const tempClient = createNonPersistingSupabaseClient();
+        let authUserId = null;
+
+        if (tempClient) {
+          const { data: signUpData, error: signUpError } = await tempClient.auth.signUp({
+            email,
+            password: initialPassword,
+            options: {
+              data: {
+                full_name: fullName,
+                role: 'teacher',
+                student_id: employeeId,
+                qualification,
+                specialization
+              }
+            }
+          });
+          if (!signUpError && signUpData?.user?.id) {
+            authUserId = signUpData.user.id;
+          }
+        }
+
+        if (authUserId) {
+          await supabase.from('profiles').upsert({
+            user_id: authUserId,
+            full_name: fullName,
+            role: 'teacher',
+            student_id: employeeId,
+            phone
+          }, { onConflict: 'user_id' });
+        }
+
         const { data, error } = await supabase
           .from('teachers')
-          .insert({ ...teacherData, employee_id: employeeId })
+          .insert({
+            ...(authUserId ? { user_id: authUserId } : {}),
+            employee_id: employeeId,
+            qualification,
+            specialization,
+            assigned_grades: assignedGrades,
+            status,
+            is_active: isActive
+          })
           .select()
           .single();
-        if (!error && data) return { data, error: null };
+
+        if (!error && data) {
+          return {
+            data: {
+              ...data,
+              full_name: fullName,
+              email,
+              phone
+            },
+            error: null
+          };
+        }
       } catch (err) {
-        console.warn('Supabase createTeacher error:', err);
+        console.warn('Supabase createTeacher error, using local store:', err);
       }
     }
 
-    const newTeacher = {
-      id: 'tch-' + Date.now(),
+    const uniqueSuffix = `${Date.now()}-${employeeId.slice(-3)}`;
+    const mockUserId = 'u-' + uniqueSuffix;
+    const mockProfile = {
+      id: 'prof-' + uniqueSuffix,
+      user_id: mockUserId,
+      full_name: fullName,
+      role: 'teacher',
+      email,
+      student_id: employeeId,
       employee_id: employeeId,
-      assigned_grades: ['Primary 1', 'JSS 1'],
-      status: 'approved',
-      is_active: true,
-      ...teacherData
+      phone,
+      qualification,
+      specialization,
+      status,
+      is_active: isActive,
+      password: initialPassword,
+      created_at: new Date().toISOString()
     };
+    const newTeacher = {
+      id: 'tch-' + uniqueSuffix,
+      user_id: mockUserId,
+      employee_id: employeeId,
+      full_name: fullName,
+      email,
+      phone,
+      qualification,
+      specialization,
+      assigned_grades: assignedGrades,
+      password: initialPassword,
+      status,
+      is_active: isActive,
+      created_at: new Date().toISOString()
+    };
+    currentMock.profiles.push(mockProfile);
     currentMock.teachers.push(newTeacher);
     saveMockData(currentMock);
     return { data: newTeacher, error: null };
@@ -1769,7 +1873,8 @@ export const db = {
       class_name: metadata.class_name || 'Primary 1',
       parent_guardian_name: metadata.parent_name || '',
       parent_guardian_phone: metadata.parent_phone || '',
-      phone
+      phone,
+      password
     };
     currentMock.profiles.push(mockProfile);
 
@@ -1784,6 +1889,7 @@ export const db = {
         qualification: metadata.qualification || 'B.Ed',
         specialization: metadata.specialization || 'Education',
         assigned_grades: ['Primary 1'],
+        password,
         is_active: true
       });
     } else if (role === 'student') {
@@ -1799,6 +1905,7 @@ export const db = {
         parent_guardian_phone: metadata.parent_phone || '',
         date_of_admission: new Date().toISOString().split('T')[0],
         class_name: metadata.class_name || 'Primary 1',
+        password,
         status: 'pending',
         is_active: false
       });
@@ -1849,13 +1956,22 @@ export const db = {
         admin_title: 'School Principal & System Admin',
         email: 'admin@school.com',
         student_id: '000000',
+        password: 'admin123',
         status: 'approved',
         is_active: true
       };
+      const expectedAdminPassword = adminProfile.password || (adminProfile.student_id === '000000' || adminProfile.email === 'admin@school.com' ? 'admin123' : '');
+      if (expectedAdminPassword && password !== expectedAdminPassword) {
+        return {
+          data: null,
+          error: { message: 'Invalid Admin ID or password. Please verify your credentials.' }
+        };
+      }
       const mockSession = {
         user: { id: adminProfile.user_id || adminProfile.id, email: adminProfile.email, role: 'admin', student_id: adminProfile.student_id || '000000' },
         profile: adminProfile
       };
+      localStorage.removeItem('sms_left_site_at');
       localStorage.setItem('sms_mock_session', JSON.stringify(mockSession));
       return { data: { user: mockSession.user, session: mockSession }, error: null };
     }
@@ -1911,6 +2027,7 @@ export const db = {
               };
             }
           }
+          localStorage.removeItem('sms_left_site_at');
           return { data, error: null };
         }
       } catch (err) {
@@ -1942,6 +2059,16 @@ export const db = {
           }
         };
       }
+      const linkedStuProfile = currentMock.profiles.find(
+        (p) => p.user_id === studentMatch.user_id || p.student_id === studentMatch.student_id
+      );
+      const expectedStudentPassword = studentMatch.password || linkedStuProfile?.password || '';
+      if (expectedStudentPassword && password !== expectedStudentPassword) {
+        return {
+          data: null,
+          error: { message: 'Invalid Portal ID or password. Please verify your password and try again.' }
+        };
+      }
       const profile = {
         id: 'prof-' + studentMatch.id,
         user_id: studentMatch.user_id || studentMatch.id,
@@ -1953,6 +2080,7 @@ export const db = {
         status: studentMatch.status
       };
       const mockSession = { user: { id: profile.user_id, student_id: profile.student_id, role: 'student' }, profile };
+      localStorage.removeItem('sms_left_site_at');
       localStorage.setItem('sms_mock_session', JSON.stringify(mockSession));
       return { data: { user: mockSession.user, session: mockSession }, error: null };
     }
@@ -1978,6 +2106,16 @@ export const db = {
           }
         };
       }
+      const linkedTchProfile = currentMock.profiles.find(
+        (p) => p.user_id === teacherMatch.user_id || p.student_id === teacherMatch.employee_id
+      );
+      const expectedTeacherPassword = teacherMatch.password || linkedTchProfile?.password || '';
+      if (expectedTeacherPassword && password !== expectedTeacherPassword) {
+        return {
+          data: null,
+          error: { message: 'Invalid Portal ID or password. Please verify your password and try again.' }
+        };
+      }
       const profile = {
         id: 'prof-' + teacherMatch.id,
         user_id: teacherMatch.user_id || teacherMatch.id,
@@ -1990,6 +2128,7 @@ export const db = {
         status: teacherMatch.status
       };
       const mockSession = { user: { id: profile.user_id, student_id: profile.student_id, role: 'teacher' }, profile };
+      localStorage.removeItem('sms_left_site_at');
       localStorage.setItem('sms_mock_session', JSON.stringify(mockSession));
       return { data: { user: mockSession.user, session: mockSession }, error: null };
     }
@@ -2019,10 +2158,17 @@ export const db = {
           }
         };
       }
+      if (existing.password && password !== existing.password) {
+        return {
+          data: null,
+          error: { message: 'Invalid Portal ID or password. Please verify your password and try again.' }
+        };
+      }
       const mockSession = {
         user: { id: existing.user_id || existing.id, email: existing.email, student_id: existing.student_id, role: existing.role },
         profile: existing
       };
+      localStorage.removeItem('sms_left_site_at');
       localStorage.setItem('sms_mock_session', JSON.stringify(mockSession));
       return { data: { user: mockSession.user, session: mockSession }, error: null };
     }
@@ -2202,6 +2348,7 @@ export const db = {
       role: 'admin',
       admin_title: adminData.admin_title || 'System Administrator',
       student_id: generatedAdminId,
+      password: adminData.password || '',
       status: 'approved',
       is_active: true,
       created_at: new Date().toISOString()
@@ -2285,6 +2432,64 @@ export const db = {
     return { data: currentMock.reset_requests || [], error: null };
   },
 
+  dismissPasswordResetRequest: async (requestId) => {
+    const currentMock = loadMockData();
+    if (currentMock.reset_requests) {
+      currentMock.reset_requests = currentMock.reset_requests.filter((r) => r.id !== requestId);
+      saveMockData(currentMock);
+    }
+    return { error: null };
+  },
+
+  changeAdminPassword: async (adminIdentifier, currentPassword, newPassword) => {
+    const currentMock = loadMockData();
+    const index = (currentMock.profiles || []).findIndex(
+      (p) =>
+        p.role === 'admin' && (
+          p.id === adminIdentifier ||
+          p.student_id === adminIdentifier ||
+          p.user_id === adminIdentifier ||
+          p.email?.toLowerCase() === String(adminIdentifier || '').toLowerCase()
+        )
+    );
+    const targetAdmin = index !== -1 ? currentMock.profiles[index] : null;
+    const storedPassword = targetAdmin?.password || (targetAdmin?.student_id === '000000' || targetAdmin?.email === 'admin@school.com' ? 'admin123' : '');
+
+    if (storedPassword && currentPassword !== storedPassword) {
+      return { data: null, error: { message: 'Current password is incorrect.' } };
+    }
+
+    if (isSupabaseConfigured()) {
+      try {
+        const { error } = await supabase.auth.updateUser({ password: newPassword });
+        if (error) return { data: null, error };
+      } catch (err) {
+        console.warn('Supabase changeAdminPassword error:', err);
+      }
+    }
+
+    if (index !== -1) {
+      currentMock.profiles[index] = { ...currentMock.profiles[index], password: newPassword };
+      const mockSessionStr = localStorage.getItem('sms_mock_session');
+      if (mockSessionStr) {
+        try {
+          const session = JSON.parse(mockSessionStr);
+          if (
+            session?.profile?.id === currentMock.profiles[index].id ||
+            session?.profile?.student_id === currentMock.profiles[index].student_id
+          ) {
+            session.profile = { ...session.profile, password: newPassword };
+            localStorage.setItem('sms_mock_session', JSON.stringify(session));
+          }
+        } catch {
+          // ignore
+        }
+      }
+      saveMockData(currentMock);
+    }
+    return { data: targetAdmin, error: null };
+  },
+
   resetUserPassword: async (identifier, newPassword) => {
     if (isSupabaseConfigured()) {
       try {
@@ -2342,6 +2547,7 @@ export const db = {
 
   signOut: async () => {
     localStorage.removeItem('sms_mock_session');
+    localStorage.removeItem('sms_left_site_at');
     if (isSupabaseConfigured()) {
       try {
         await supabase.auth.signOut();
