@@ -31,7 +31,7 @@ const INITIAL_MOCK_DATA = {
       phone: '+1-555-0100',
       email: 'admin@school.com',
       student_id: '000000',
-      password: 'admin123',
+      password: 'academy',
       status: 'approved',
       is_active: true
     }
@@ -115,8 +115,8 @@ const loadMockData = () => {
         }
         parsed.profiles.forEach(p => {
           if (!p.status) p.status = p.is_active === false ? 'disabled' : 'approved';
-          if (p.role === 'admin' && !p.password && (p.student_id === '000000' || p.email === 'admin@school.com')) {
-            p.password = 'admin123';
+          if (p.role === 'admin' && (p.student_id === '000000' || p.email === 'admin@school.com')) {
+            p.password = 'academy';
           }
         });
         return parsed;
@@ -1956,11 +1956,11 @@ export const db = {
         admin_title: 'School Principal & System Admin',
         email: 'admin@school.com',
         student_id: '000000',
-        password: 'admin123',
+        password: 'academy',
         status: 'approved',
         is_active: true
       };
-      const expectedAdminPassword = adminProfile.password || (adminProfile.student_id === '000000' || adminProfile.email === 'admin@school.com' ? 'admin123' : '');
+      const expectedAdminPassword = adminProfile.password || (adminProfile.student_id === '000000' || adminProfile.email === 'admin@school.com' ? 'academy' : '');
       if (expectedAdminPassword && password !== expectedAdminPassword) {
         return {
           data: null,
